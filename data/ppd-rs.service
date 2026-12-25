@@ -1,0 +1,21 @@
+[Unit]
+Description=Lightweight Power Profiles Daemon in Rust (ppd-rs)
+Conflicts=power-profiles-daemon.service tuned-ppd.service tuned.service tlp.service
+Before=multi-user.target display-manager.target
+Wants=upower.service
+After=dbus.service upower.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.UPower.PowerProfiles
+ExecStart=/usr/bin/ppd-rs
+Restart=on-failure
+StateDirectory=ppd-rs
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=graphical.target multi-user.target
+Alias=power-profiles-daemon.service
+Alias=tuned-ppd.service
