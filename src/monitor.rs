@@ -84,7 +84,8 @@ impl SysfsMonitor {
             return Ok(None);
         }
 
-        let async_fd = AsyncFd::new(owned_fd)?;
+        // SAFETY: `owned_fd` is a valid non-blocking inotify fd owned exclusively by `AsyncFd`.
+        let async_fd = unsafe { AsyncFd::register(owned_fd) }?;
         Ok(Some(Self {
             async_fd,
             _pinned_files: pinned_files,
