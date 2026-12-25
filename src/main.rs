@@ -235,9 +235,20 @@ fn main() -> ExitCode {
         }
     };
 
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Failed to initialize Tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     match opts.command {
         Mode::Client(cmd) => {
-            if let Err(e) = zbus::block_on(run_client(cmd, opts.use_session_bus)) {
+            if let Err(e) = rt.block_on(run_client(cmd, opts.use_session_bus)) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -257,16 +268,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            // Install signalfd mask before any background socket tasks are spawned
-            let sig_monitor = match SignalMonitor::new() {
-                Ok(m) => m,
-                Err(e) => {
-                    error!("Failed to initialize signal handler: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-
-            if let Err(e) = zbus::block_on(run_daemon(opts, sig_monitor)) {
+            if let Err(e) = rt.block_on(run_daemon(opts)) {
                 error!("{e}");
                 return ExitCode::FAILURE;
             }
@@ -275,7 +277,9 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run_daemon(opts: CliOptions, sig_monitor: SignalMonitor) -> Result<(), String> {
+async fn run_daemon(opts: CliOptions) -> Result<(), String> {
+    let mut sig_monitor =
+        SignalMonitor::new().map_err(|e| format!("Failed to initialize signal handler: {e}"))?;
     let mut cfg = Config::load(opts.config_file.as_deref())?;
     if opts.no_polkit || opts.use_session_bus {
         cfg.polkit = false;
@@ -362,7 +366,7 @@ async fn run_daemon(opts: CliOptions, sig_monitor: SignalMonitor) -> Result<(), 
                 }
             }
         }
-        futures_lite::future::pending::<()>().await;
+        std::future::pending::<()>().await;
     };
 
     let signal_loop = async {
@@ -383,13 +387,11 @@ async fn run_daemon(opts: CliOptions, sig_monitor: SignalMonitor) -> Result<(), 
         }
     };
 
-    futures_lite::future::or(
-        signal_loop,
-        async {
-            futures_lite::future::or(dbus_watcher, sysfs_loop).await;
-        },
-    )
-    .await;
+    tokio::select! {
+        _ = signal_loop => {}
+        _ = dbus_watcher => {}
+        _ = sysfs_loop => {}
+    }
 
     Ok(())
 }

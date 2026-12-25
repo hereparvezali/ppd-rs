@@ -3,7 +3,7 @@ use crate::hardware::HardwareBackend;
 use crate::polkit::check_authorization;
 use crate::profile::{PerformanceDegraded, Profile};
 use crate::{debug, info, warn};
-use async_lock::Mutex;
+use tokio::sync::Mutex;
 use futures_lite::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -702,31 +702,15 @@ pub async fn watch_dbus_events(conn: Connection, ctrl: Arc<Controller>) {
     let mut name_changes = dbus_proxy.receive_name_owner_changed().await.ok();
 
     loop {
-        let next_event = async {
-            futures_lite::future::or(
-                async {
-                    if let Some(stream) = &mut name_changes
-                        && let Some(sig) = stream.next().await
-                    {
-                        return EventItem::NameOwner(sig);
-                    }
-                    futures_lite::future::pending().await
-                },
-                async {
-                    if let Some(stream) = &mut msg_stream
-                        && let Some(Ok(msg)) = stream.next().await
-                    {
-                        return EventItem::Message(msg);
-                    }
-                    futures_lite::future::pending().await
-                },
-            )
-            .await
-        };
-
-        match next_event.await {
-            EventItem::NameOwner(sig) => {
-                if let Ok(args) = sig.args()
+        tokio::select! {
+            sig = async {
+                match &mut name_changes {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(sig) = sig
+                    && let Ok(args) = sig.args()
                     && args.new_owner().is_none()
                     && args.name().starts_with(':')
                 {
@@ -734,32 +718,34 @@ pub async fn watch_dbus_events(conn: Connection, ctrl: Arc<Controller>) {
                         .await;
                 }
             }
-            EventItem::Message(msg) => {
-                let hdr = msg.header();
-                if hdr.path().map(|p| p.as_str()) == Some(UPOWER_OBJECT_PATH)
-                    && hdr.member().map(|m| m.as_str()) == Some("PropertiesChanged")
-                    && let Ok((iface, changed, _invalidated)) = msg
-                        .body()
-                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                    && iface == UPOWER_INTERFACE
-                {
-                    if let Some(val) = changed.get("OnBattery") {
-                        if let Ok(on_bat) = bool::try_from(val) {
-                            debug!("UPower OnBattery signal: {}", on_bat);
+            msg = async {
+                match &mut msg_stream {
+                    Some(stream) => stream.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(Ok(msg)) = msg {
+                    let hdr = msg.header();
+                    if hdr.path().map(|p| p.as_str()) == Some(UPOWER_OBJECT_PATH)
+                        && hdr.member().map(|m| m.as_str()) == Some("PropertiesChanged")
+                        && let Ok((iface, changed, _invalidated)) = msg
+                            .body()
+                            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                        && iface == UPOWER_INTERFACE
+                    {
+                        if let Some(val) = changed.get("OnBattery") {
+                            if let Ok(on_bat) = bool::try_from(val) {
+                                debug!("UPower OnBattery signal: {}", on_bat);
+                                ctrl.handle_battery_change(&conn, on_bat).await;
+                            }
+                        } else if let Ok(on_bat) = query_upower_on_battery(&conn).await {
                             ctrl.handle_battery_change(&conn, on_bat).await;
                         }
-                    } else if let Ok(on_bat) = query_upower_on_battery(&conn).await {
-                        ctrl.handle_battery_change(&conn, on_bat).await;
                     }
                 }
             }
         }
     }
-}
-
-enum EventItem {
-    NameOwner(zbus::fdo::NameOwnerChanged),
-    Message(zbus::Message),
 }
 
 async fn query_upower_on_battery(conn: &Connection) -> Result<bool, zbus::Error> {
