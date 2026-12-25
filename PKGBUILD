@@ -13,7 +13,7 @@ optdepends=(
   'upower: real-time AC/battery D-Bus signal updates'
 )
 provides=('power-profiles-daemon')
-conflicts=('power-profiles-daemon' 'tuned-ppd', 'tlp-pd')
+conflicts=('power-profiles-daemon' 'tuned-ppd' 'tlp-pd')
 backup=('etc/ppd-rs.conf')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
