@@ -1,6 +1,6 @@
 # Maintainer: Parvez Ali <https://github.com/hereparvezali>
 pkgname=ppd-rs
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Ultra-low-RAM standalone Rust replacement for tuned-ppd and power-profiles-daemon"
 arch=('x86_64' 'aarch64')
