@@ -1,4 +1,3 @@
-use async_io::Async;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io;
@@ -6,6 +5,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::unix::AsyncFd;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 const CLOSE_MODIFY_BUFFER: Duration = Duration::from_millis(120);
 
@@ -27,11 +28,9 @@ enum WatchKind {
     Degraded,
 }
 
-/// Zero-thread async inotify watcher using `async-io`'s epoll reactor.
-/// Pins virtual sysfs files open (just like `tuned-ppd` / `power-profiles-daemon`)
-/// so the kernel emits inotify notifications on virtual sysfs attributes.
+/// Async inotify watcher backed by `tokio::io::unix::AsyncFd`.
 pub struct SysfsMonitor {
-    async_fd: Async<OwnedFd>,
+    async_fd: AsyncFd<OwnedFd>,
     _pinned_files: Vec<File>,
     watches: Vec<WatchTarget>,
     platform_file_open: bool,
@@ -85,7 +84,7 @@ impl SysfsMonitor {
             return Ok(None);
         }
 
-        let async_fd = Async::new_nonblocking(owned_fd)?;
+        let async_fd = AsyncFd::new(owned_fd)?;
         Ok(Some(Self {
             async_fd,
             _pinned_files: pinned_files,
@@ -98,7 +97,7 @@ impl SysfsMonitor {
     pub async fn next_events(&mut self) -> io::Result<Vec<SysfsEvent>> {
         let mut buf = [0u8; 1024];
         loop {
-            self.async_fd.readable().await?;
+            let mut guard = self.async_fd.readable().await?;
             let n = unsafe {
                 libc::read(
                     self.async_fd.as_raw_fd(),
@@ -108,14 +107,17 @@ impl SysfsMonitor {
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::Interrupted
-                {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 return Err(err);
             }
             if n == 0 {
+                guard.clear_ready();
                 continue;
             }
 
@@ -170,8 +172,6 @@ impl SysfsMonitor {
                             self.platform_file_open = false;
                         }
                         if (hdr.mask & libc::IN_MODIFY) != 0 {
-                            // Kernel/firmware hotkey changes modify platform_profile without
-                            // userspace opening it for write.
                             let recently_closed = self
                                 .platform_last_close
                                 .is_some_and(|t| t.elapsed() < CLOSE_MODIFY_BUFFER);
@@ -216,62 +216,27 @@ pub enum PosixSignal {
     Reload,
 }
 
-/// Zero-thread async POSIX signal receiver via Linux `signalfd`.
+/// Async POSIX signal receiver backed by `tokio::signal::unix`.
 pub struct SignalMonitor {
-    async_fd: Async<OwnedFd>,
+    sigint: Signal,
+    sigterm: Signal,
+    sighup: Signal,
 }
 
 impl SignalMonitor {
     pub fn new() -> io::Result<Self> {
-        unsafe {
-            let mut mask: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, libc::SIGINT);
-            libc::sigaddset(&mut mask, libc::SIGTERM);
-            libc::sigaddset(&mut mask, libc::SIGHUP);
-
-            if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            let sfd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
-            if sfd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let owned = OwnedFd::from_raw_fd(sfd);
-            Ok(Self {
-                async_fd: Async::new_nonblocking(owned)?,
-            })
-        }
+        Ok(Self {
+            sigint: signal(SignalKind::interrupt())?,
+            sigterm: signal(SignalKind::terminate())?,
+            sighup: signal(SignalKind::hangup())?,
+        })
     }
 
-    pub async fn next_signal(&self) -> io::Result<PosixSignal> {
-        let info_size = std::mem::size_of::<libc::signalfd_siginfo>();
-        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
-        loop {
-            self.async_fd.readable().await?;
-            let n = unsafe {
-                libc::read(
-                    self.async_fd.as_raw_fd(),
-                    (&raw mut info).cast::<libc::c_void>(),
-                    info_size,
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::Interrupted
-                {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n as usize == info_size {
-                match info.ssi_signo as libc::c_int {
-                    libc::SIGHUP => return Ok(PosixSignal::Reload),
-                    _ => return Ok(PosixSignal::Terminate),
-                }
-            }
+    pub async fn next_signal(&mut self) -> io::Result<PosixSignal> {
+        tokio::select! {
+            _ = self.sigint.recv() => Ok(PosixSignal::Terminate),
+            _ = self.sigterm.recv() => Ok(PosixSignal::Terminate),
+            _ = self.sighup.recv() => Ok(PosixSignal::Reload),
         }
     }
 }

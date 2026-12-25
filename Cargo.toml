@@ -6,11 +6,10 @@ description = "Lightweight, zero-Python Power Profiles Daemon replacement in Rus
 license = "MIT"
 
 [dependencies]
-async-io = "2.6"
-async-lock = "3.4"
 futures-lite = { version = "2.6", default-features = false, features = ["std"] }
 libc = "0.2"
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+tokio = { version = "1", features = ["rt", "net", "signal", "sync", "macros"] }
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [profile.release]
 opt-level = "z"
