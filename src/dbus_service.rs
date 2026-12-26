@@ -703,14 +703,8 @@ pub async fn watch_dbus_events(conn: Connection, ctrl: Arc<Controller>) {
 
     loop {
         tokio::select! {
-            sig = async {
-                match &mut name_changes {
-                    Some(stream) => stream.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(sig) = sig
-                    && let Ok(args) = sig.args()
+            sig = next_from_opt(&mut name_changes) => {
+                if let Ok(args) = sig.args()
                     && args.new_owner().is_none()
                     && args.name().starts_with(':')
                 {
@@ -718,33 +712,39 @@ pub async fn watch_dbus_events(conn: Connection, ctrl: Arc<Controller>) {
                         .await;
                 }
             }
-            msg = async {
-                match &mut msg_stream {
-                    Some(stream) => stream.next().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(Ok(msg)) = msg {
-                    let hdr = msg.header();
-                    if hdr.path().map(|p| p.as_str()) == Some(UPOWER_OBJECT_PATH)
-                        && hdr.member().map(|m| m.as_str()) == Some("PropertiesChanged")
-                        && let Ok((iface, changed, _invalidated)) = msg
-                            .body()
-                            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                        && iface == UPOWER_INTERFACE
-                    {
-                        if let Some(val) = changed.get("OnBattery") {
-                            if let Ok(on_bat) = bool::try_from(val) {
-                                debug!("UPower OnBattery signal: {}", on_bat);
-                                ctrl.handle_battery_change(&conn, on_bat).await;
-                            }
-                        } else if let Ok(on_bat) = query_upower_on_battery(&conn).await {
+            Ok(msg) = next_from_opt(&mut msg_stream) => {
+                let hdr = msg.header();
+                if hdr.path().map(|p| p.as_str()) == Some(UPOWER_OBJECT_PATH)
+                    && hdr.member().map(|m| m.as_str()) == Some("PropertiesChanged")
+                    && let Ok((iface, changed, _invalidated)) = msg
+                        .body()
+                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                    && iface == UPOWER_INTERFACE
+                {
+                    if let Some(val) = changed.get("OnBattery") {
+                        if let Ok(on_bat) = bool::try_from(val) {
+                            debug!("UPower OnBattery signal: {}", on_bat);
                             ctrl.handle_battery_change(&conn, on_bat).await;
                         }
+                    } else if let Ok(on_bat) = query_upower_on_battery(&conn).await {
+                        ctrl.handle_battery_change(&conn, on_bat).await;
                     }
                 }
             }
         }
+    }
+}
+
+async fn next_from_opt<S>(opt: &mut Option<S>) -> S::Item
+where
+    S: futures_lite::Stream + Unpin,
+{
+    match opt {
+        Some(stream) => match stream.next().await {
+            Some(item) => item,
+            None => std::future::pending().await,
+        },
+        None => std::future::pending().await,
     }
 }
 
@@ -766,12 +766,17 @@ fn str_val(s: &str) -> OwnedValue {
     OwnedValue::try_from(zbus::zvariant::Value::from(s)).expect("valid D-Bus string")
 }
 
-async fn emit_active_profile_changed(conn: &Connection) {
-    if let Ok(iface) = conn
-        .object_server()
+async fn modern_iface(
+    conn: &Connection,
+) -> Option<zbus::object_server::InterfaceRef<ModernPowerProfiles>> {
+    conn.object_server()
         .interface::<_, ModernPowerProfiles>(MODERN_OBJECT_PATH)
         .await
-    {
+        .ok()
+}
+
+async fn emit_active_profile_changed(conn: &Connection) {
+    if let Some(iface) = modern_iface(conn).await {
         let _ = iface
             .get()
             .await
@@ -781,11 +786,7 @@ async fn emit_active_profile_changed(conn: &Connection) {
 }
 
 async fn emit_holds_changed(conn: &Connection) {
-    if let Ok(iface) = conn
-        .object_server()
-        .interface::<_, ModernPowerProfiles>(MODERN_OBJECT_PATH)
-        .await
-    {
+    if let Some(iface) = modern_iface(conn).await {
         let _ = iface
             .get()
             .await
@@ -795,11 +796,7 @@ async fn emit_holds_changed(conn: &Connection) {
 }
 
 async fn emit_degraded_changed(conn: &Connection) {
-    if let Ok(iface) = conn
-        .object_server()
-        .interface::<_, ModernPowerProfiles>(MODERN_OBJECT_PATH)
-        .await
-    {
+    if let Some(iface) = modern_iface(conn).await {
         let _ = iface
             .get()
             .await
@@ -809,11 +806,7 @@ async fn emit_degraded_changed(conn: &Connection) {
 }
 
 async fn emit_actions_info_changed(conn: &Connection) {
-    if let Ok(iface) = conn
-        .object_server()
-        .interface::<_, ModernPowerProfiles>(MODERN_OBJECT_PATH)
-        .await
-    {
+    if let Some(iface) = modern_iface(conn).await {
         let _ = iface
             .get()
             .await
@@ -823,11 +816,7 @@ async fn emit_actions_info_changed(conn: &Connection) {
 }
 
 async fn emit_profile_released(conn: &Connection, cookie: u32) {
-    if let Ok(iface) = conn
-        .object_server()
-        .interface::<_, ModernPowerProfiles>(MODERN_OBJECT_PATH)
-        .await
-    {
+    if let Some(iface) = modern_iface(conn).await {
         let _ = ModernPowerProfiles::profile_released(iface.signal_emitter(), cookie).await;
     }
 }

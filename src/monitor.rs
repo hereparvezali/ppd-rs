@@ -99,32 +99,16 @@ impl SysfsMonitor {
         let mut buf = [0u8; 1024];
         loop {
             let mut guard = self.async_fd.readable().await?;
-            let n = unsafe {
-                libc::read(
-                    self.async_fd.as_raw_fd(),
-                    buf.as_mut_ptr().cast::<libc::c_void>(),
-                    buf.len(),
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    guard.clear_ready();
-                    continue;
+            match guard.try_io(|inner| read_inotify(inner.as_raw_fd(), &mut buf)) {
+                Ok(Ok(n)) if n > 0 => {
+                    let events = self.parse_buffer(&buf[..n]);
+                    if !events.is_empty() {
+                        return Ok(events);
+                    }
                 }
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                guard.clear_ready();
-                continue;
-            }
-
-            let events = self.parse_buffer(&buf[..n as usize]);
-            if !events.is_empty() {
-                return Ok(events);
+                Ok(Ok(_)) | Err(_) => continue,
+                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(err)) => return Err(err),
             }
         }
     }
@@ -188,6 +172,15 @@ impl SysfsMonitor {
             }
         }
         out
+    }
+}
+
+fn read_inotify(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
     }
 }
 

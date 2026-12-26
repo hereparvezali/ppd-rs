@@ -225,7 +225,8 @@ fn is_subcommand(s: &str) -> bool {
     )
 }
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(Some(o)) => o,
         Ok(None) => return ExitCode::SUCCESS,
@@ -235,20 +236,9 @@ fn main() -> ExitCode {
         }
     };
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("Failed to initialize Tokio runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     match opts.command {
         Mode::Client(cmd) => {
-            if let Err(e) = rt.block_on(run_client(cmd, opts.use_session_bus)) {
+            if let Err(e) = run_client(cmd, opts.use_session_bus).await {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -268,7 +258,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            if let Err(e) = rt.block_on(run_daemon(opts)) {
+            if let Err(e) = run_daemon(opts).await {
                 error!("{e}");
                 return ExitCode::FAILURE;
             }
@@ -340,58 +330,58 @@ async fn run_daemon(opts: CliOptions) -> Result<(), String> {
         MODERN_BUS_NAME
     );
 
-    // Run all event loops concurrently on the single main thread (zero extra threads!)
-    let dbus_watcher = watch_dbus_events(conn.clone(), Arc::clone(&ctrl));
-
-    let sysfs_loop = async {
-        if let Some(mon) = &mut sysfs_monitor {
-            loop {
-                match mon.next_events().await {
-                    Ok(events) => {
-                        for ev in events {
-                            match ev {
-                                SysfsEvent::PlatformProfileChanged => {
-                                    ctrl.handle_platform_hotkey(&conn).await;
-                                }
-                                SysfsEvent::PerformanceDegradedChanged => {
-                                    ctrl.handle_degraded_check(&conn).await;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Sysfs monitor stopped: {e}");
-                        break;
-                    }
-                }
-            }
-        }
-        std::future::pending::<()>().await;
-    };
-
-    let signal_loop = async {
-        loop {
-            match sig_monitor.next_signal().await {
-                Ok(PosixSignal::Reload) => {
-                    ctrl.reload_config(&conn).await;
-                }
-                Ok(PosixSignal::Terminate) => {
-                    info!("Received termination signal, shutting down cleanly.");
-                    break;
-                }
-                Err(e) => {
-                    warn!("Signal monitor error: {e}");
-                    break;
-                }
-            }
-        }
-    };
-
     tokio::select! {
-        _ = signal_loop => {}
-        _ = dbus_watcher => {}
-        _ = sysfs_loop => {}
+        _ = watch_signals(&mut sig_monitor, &conn, &ctrl) => {}
+        _ = watch_dbus_events(conn.clone(), Arc::clone(&ctrl)) => {}
+        _ = watch_sysfs_events(&mut sysfs_monitor, &conn, &ctrl) => {}
     }
 
     Ok(())
+}
+
+async fn watch_signals(
+    sig_monitor: &mut SignalMonitor,
+    conn: &zbus::Connection,
+    ctrl: &Controller,
+) {
+    loop {
+        match sig_monitor.next_signal().await {
+            Ok(PosixSignal::Reload) => ctrl.reload_config(conn).await,
+            Ok(PosixSignal::Terminate) => {
+                info!("Received termination signal, shutting down cleanly.");
+                break;
+            }
+            Err(e) => {
+                warn!("Signal monitor error: {e}");
+                break;
+            }
+        }
+    }
+}
+
+async fn watch_sysfs_events(
+    sysfs_monitor: &mut Option<SysfsMonitor>,
+    conn: &zbus::Connection,
+    ctrl: &Controller,
+) {
+    let Some(mon) = sysfs_monitor else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        match mon.next_events().await {
+            Ok(events) => {
+                for ev in events {
+                    match ev {
+                        SysfsEvent::PlatformProfileChanged => ctrl.handle_platform_hotkey(conn).await,
+                        SysfsEvent::PerformanceDegradedChanged => ctrl.handle_degraded_check(conn).await,
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Sysfs monitor stopped: {e}");
+                break;
+            }
+        }
+    }
 }
