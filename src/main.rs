@@ -225,8 +225,7 @@ fn is_subcommand(s: &str) -> bool {
     )
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let opts = match parse_args() {
         Ok(Some(o)) => o,
         Ok(None) => return ExitCode::SUCCESS,
@@ -236,9 +235,20 @@ async fn main() -> ExitCode {
         }
     };
 
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Failed to initialize Tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     match opts.command {
         Mode::Client(cmd) => {
-            if let Err(e) = run_client(cmd, opts.use_session_bus).await {
+            if let Err(e) = rt.block_on(run_client(cmd, opts.use_session_bus)) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
@@ -258,7 +268,7 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            if let Err(e) = run_daemon(opts).await {
+            if let Err(e) = rt.block_on(run_daemon(opts)) {
                 error!("{e}");
                 return ExitCode::FAILURE;
             }
