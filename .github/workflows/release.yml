@@ -1,0 +1,127 @@
+name: Release & Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-packages:
+    name: Build .deb & .rpm (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: Run tests
+        run: cargo test --locked --release
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Build .deb package
+        run: cargo deb --no-build
+
+      - name: Build .rpm package
+        run: cargo generate-rpm
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp target/debian/*.deb dist/
+          cp target/generate-rpm/*.rpm dist/
+          ls -lh dist/
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: build-packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
+
+  publish-aur:
+    name: Publish to AUR
+    needs: github-release
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install AUR publishing tools
+        run: pacman -Syu --noconfirm --needed git openssh pacman-contrib
+
+      - name: Configure SSH and push to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKGVER="${TAG_NAME#v}"
+
+          # Set up non-root builder user (makepkg/updpkgsums cannot run as root)
+          useradd -m builder
+          install -d -m 700 -o builder -g builder /home/builder/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builder/.ssh/id_ed25519
+          chmod 600 /home/builder/.ssh/id_ed25519
+          chown builder:builder /home/builder/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 aur.archlinux.org >> /home/builder/.ssh/known_hosts
+          chown builder:builder /home/builder/.ssh/known_hosts
+
+          su - builder -c "
+            set -euo pipefail
+            git config --global user.name 'hereparvezali'
+            git config --global user.email 'hereparvezali@users.noreply.github.com'
+
+            git clone ssh://aur@aur.archlinux.org/ppd-rs.git /home/builder/aur-ppd-rs
+            cp '$GITHUB_WORKSPACE/PKGBUILD' /home/builder/aur-ppd-rs/PKGBUILD
+            cd /home/builder/aur-ppd-rs
+
+            sed -i \"s/^pkgver=.*/pkgver=$PKGVER/\" PKGBUILD
+            sed -i 's/^pkgrel=.*/pkgrel=1/' PKGBUILD
+
+            updpkgsums
+            makepkg --printsrcinfo > .SRCINFO
+
+            git add PKGBUILD .SRCINFO
+            if git diff --cached --quiet; then
+              echo 'No AUR changes to commit.'
+            else
+              git commit -m \"Update to $PKGVER\"
+              git push origin HEAD:master
+            fi
+          "

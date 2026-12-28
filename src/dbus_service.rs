@@ -12,8 +12,7 @@ use std::sync::Arc;
 use zbus::fdo::{DBusProxy, Error as FdoError};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::OwnedValue;
-use zbus::{Connection, interface};
+use zbus::{Connection, OwnedVariant, Variant, interface};
 
 pub const MODERN_BUS_NAME: &str = "org.freedesktop.UPower.PowerProfiles";
 pub const MODERN_OBJECT_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
@@ -58,7 +57,7 @@ impl InnerState {
         }
     }
 
-    pub fn profiles_dbus_array(&self) -> Vec<HashMap<String, OwnedValue>> {
+    pub fn profiles_dbus_array(&self) -> Vec<HashMap<String, OwnedVariant>> {
         let cpu_drv = self.hw.cpu_driver();
         let plat_drv = self.hw.platform_driver();
         let legacy_drv = self.hw.combined_driver_label();
@@ -77,7 +76,7 @@ impl InnerState {
             .collect()
     }
 
-    pub fn holds_dbus_array(&self) -> Vec<HashMap<String, OwnedValue>> {
+    pub fn holds_dbus_array(&self) -> Vec<HashMap<String, OwnedVariant>> {
         self.holds
             .iter()
             .map(|h| {
@@ -98,7 +97,7 @@ impl InnerState {
             .collect()
     }
 
-    pub fn actions_info_dbus_array(&self) -> Vec<HashMap<String, OwnedValue>> {
+    pub fn actions_info_dbus_array(&self) -> Vec<HashMap<String, OwnedVariant>> {
         self.hw
             .actions_state(&self.config)
             .into_iter()
@@ -106,7 +105,7 @@ impl InnerState {
                 let mut map = HashMap::with_capacity(3);
                 map.insert("Name".to_string(), str_val(a.name));
                 map.insert("Description".to_string(), str_val(a.description));
-                map.insert("Enabled".to_string(), OwnedValue::from(a.enabled));
+                map.insert("Enabled".to_string(), OwnedVariant::from(a.enabled));
                 map
             })
             .collect()
@@ -627,7 +626,7 @@ impl ModernPowerProfiles {
     }
 
     #[zbus(property)]
-    async fn profiles(&self) -> Vec<HashMap<String, OwnedValue>> {
+    async fn profiles(&self) -> Vec<HashMap<String, OwnedVariant>> {
         self.ctrl.state.lock().await.profiles_dbus_array()
     }
 
@@ -637,12 +636,12 @@ impl ModernPowerProfiles {
     }
 
     #[zbus(property)]
-    async fn actions_info(&self) -> Vec<HashMap<String, OwnedValue>> {
+    async fn actions_info(&self) -> Vec<HashMap<String, OwnedVariant>> {
         self.ctrl.state.lock().await.actions_info_dbus_array()
     }
 
     #[zbus(property)]
-    async fn active_profile_holds(&self) -> Vec<HashMap<String, OwnedValue>> {
+    async fn active_profile_holds(&self) -> Vec<HashMap<String, OwnedVariant>> {
         self.ctrl.state.lock().await.holds_dbus_array()
     }
 
@@ -686,18 +685,15 @@ pub async fn watch_dbus_events(conn: Connection, ctrl: Arc<Controller>) {
     let upower_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(UPOWER_BUS_NAME)
-        .and_then(|b| b.path(UPOWER_OBJECT_PATH))
-        .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-        .and_then(|b| b.member("PropertiesChanged"))
-        .ok()
-        .map(|b| b.build());
+        .path(UPOWER_OBJECT_PATH)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .build();
 
-    let mut msg_stream = if let Some(rule) = upower_rule {
+    if let Ok(rule) = upower_rule {
         let _ = dbus_proxy.add_match_rule(rule).await;
-        Some(zbus::MessageStream::from(&conn))
-    } else {
-        None
-    };
+    }
+    let mut msg_stream = Some(zbus::MessageStream::from(&conn));
 
     let mut name_changes = dbus_proxy.receive_name_owner_changed().await.ok();
 
@@ -718,7 +714,7 @@ pub async fn watch_dbus_events(conn: Connection, ctrl: Arc<Controller>) {
                     && hdr.member().map(|m| m.as_str()) == Some("PropertiesChanged")
                     && let Ok((iface, changed, _invalidated)) = msg
                         .body()
-                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
                     && iface == UPOWER_INTERFACE
                 {
                     if let Some(val) = changed.get("OnBattery") {
@@ -758,12 +754,12 @@ async fn query_upower_on_battery(conn: &Connection) -> Result<bool, zbus::Error>
             &(UPOWER_INTERFACE, "OnBattery"),
         )
         .await?;
-    let val: OwnedValue = reply.body().deserialize()?;
+    let val: OwnedVariant = reply.body().deserialize()?;
     bool::try_from(&val).map_err(|e| zbus::Error::Failure(e.to_string()))
 }
 
-fn str_val(s: &str) -> OwnedValue {
-    OwnedValue::try_from(zbus::zvariant::Value::from(s)).expect("valid D-Bus string")
+fn str_val(s: &str) -> OwnedVariant {
+    OwnedVariant::try_from(Variant::from(s)).expect("valid D-Bus string")
 }
 
 async fn modern_iface(

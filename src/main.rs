@@ -322,14 +322,11 @@ async fn run_daemon(opts: CliOptions) -> Result<(), String> {
         ConnBuilder::session()
     } else {
         ConnBuilder::system()
-    }
-    .map_err(|e| format!("Failed to create D-Bus builder: {e}"))?;
+    };
 
     let conn = builder
         .serve_at(MODERN_OBJECT_PATH, modern_iface)
-        .map_err(|e| format!("Failed to register {MODERN_OBJECT_PATH}: {e}"))?
         .name(MODERN_BUS_NAME)
-        .map_err(|e| format!("Failed to request name {MODERN_BUS_NAME}: {e}"))?
         .build()
         .await
         .map_err(|e| format!("Failed to start D-Bus service: {e}"))?;

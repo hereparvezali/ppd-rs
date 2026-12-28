@@ -1,8 +1,7 @@
 use crate::{debug, warn};
 use std::collections::HashMap;
-use zbus::Connection;
 use zbus::fdo::{DBusProxy, Error as FdoError};
-use zbus::zvariant::Value;
+use zbus::{Connection, Variant};
 
 const POLKIT_DEST: &str = "org.freedesktop.PolicyKit1";
 const POLKIT_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
@@ -40,8 +39,8 @@ pub async fn check_authorization(
     }
 
     let action_id = format!("{namespace}.{action_suffix}");
-    let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
-    subject_details.insert("name", Value::from(caller));
+    let mut subject_details: HashMap<&str, Variant<'_>> = HashMap::new();
+    subject_details.insert("name", Variant::from(caller));
     let subject = ("system-bus-name", subject_details);
     let details: HashMap<&str, &str> = HashMap::new();
 
